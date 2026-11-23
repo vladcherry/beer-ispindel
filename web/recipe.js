@@ -46,6 +46,10 @@
     list("fermentables", (x, p) => { need(isText(x.name), `${p}.name`); need(isNum(x.kg, 0.001, 100), `${p}.kg 0–100`); });
     list("hops", (x, p) => {
       need(isText(x.name), `${p}.name`); need(isNum(x.g, 0.1, 2000), `${p}.g 0–2000`);
+      // Когда класть сухой хмель: при плотности, на N-й день или на стадии (по умолчанию — на затухании).
+      if (x.at_plato != null) need(isNum(x.at_plato, -3, 40), `${p}.at_plato`);
+      if (x.at_day != null) need(isNum(x.at_day, 0, 60), `${p}.at_day 0–60`);
+      if (x.at_stage != null) need(STAGES.includes(x.at_stage), `${p}.at_stage`);
       if (x.alpha != null) need(isNum(x.alpha, 0, 25), `${p}.alpha 0–25 %`);
       need(HOP_USE.includes(x.use), `${p}.use`);
       if (x.min != null) need(isNum(x.min, 0, 240), `${p}.min 0–240`);
@@ -70,6 +74,13 @@
       if (r.priming && r.priming.sugar != null) need(["sucrose", "dextrose"].includes(r.priming.sugar), "priming.sugar");
     }
     if (r.notes != null) need(isText(r.notes, 2000), "notes");
+    if (r.actions != null && need(Array.isArray(r.actions) && r.actions.length <= 20, "actions must be a list (≤ 20)")) {
+      r.actions.forEach((a, i) => {
+        if (!need(a && typeof a === "object", `actions[${i}] bad`)) return;
+        need(isText(a.text, 300), `actions[${i}].text`);
+        need(whenOk(a.when, r.actions.length), `actions[${i}].when: {stage} | {plato} | {days} | {before_end_h} | {after, days}`);
+      });
+    }
     // Засыпь правдоподобна для такой плотности: при 75 % эффективности 1 кг солода даёт ≈ 0,6 кг экстракта.
     if (!err.length && r.fermentables && r.fermentables.length) {
       const kg = r.fermentables.reduce((s, x) => s + x.kg, 0);
@@ -77,6 +88,81 @@
       need(kg >= extract * 0.8 && kg <= extract * 3, `fermentables ${kg.toFixed(2)} kg don't fit og ${r.og} °P for ${r.batch_l} L`);
     }
     return err;
+  }
+
+  // Условие действия: стадия, плотность, день от начала партии, за N часов до конца брожения
+  // или через N дней после другого действия (after — номер действия в actions или ключ).
+  function whenOk(w, n) {
+    if (!w || typeof w !== "object" || Array.isArray(w)) return false;
+    const k = Object.keys(w).sort().join(",");
+    if (k === "stage") return STAGES.includes(w.stage);
+    if (k === "plato") return isNum(w.plato, -3, 40);
+    if (k === "days") return isNum(w.days, 0, 365);
+    if (k === "before_end_h") return isNum(w.before_end_h, 0, 336);
+    if (k === "after,days") return isNum(w.days, 0, 60) && ((Number.isInteger(w.after) && w.after >= 0 && w.after < (n ?? 20)) || (typeof w.after === "string" && /^[a-z0-9]{1,12}$/.test(w.after)));
+    return false;
+  }
+
+  // Действия по рецепту, о которых стоит напомнить во время брожения: переход к следующему шагу плана,
+  // сухое охмеление (хмель с одинаковым временем — одним действием) и его окончание, свои действия рецепта.
+  // key — устойчивый в пределах рецепта: по нему сервер и приложение помнят, что уже напомнили и что сделано.
+  function actions(r) {
+    const out = [], steps = (r && r.fermentation) || [];
+    steps.forEach((s, i) => {
+      if (i > 0) out.push({ key: "step" + i, kind: "step", when: { ...steps[i - 1].until }, temp: s.temp, note: s.note || null });
+    });
+    const groups = new Map();
+    for (const h of (r && r.hops) || []) {
+      if (h.use !== "dry") continue;
+      const when = h.at_plato != null ? { plato: h.at_plato } : h.at_day != null ? { days: h.at_day } : h.at_stage ? { stage: h.at_stage } : { stage: "slowing" };
+      const days = h.days ?? 3, k = JSON.stringify(when) + "|" + days;
+      if (!groups.has(k)) groups.set(k, { when, days, hops: [] });
+      groups.get(k).hops.push({ name: loc(h.name, "en"), g: h.g });
+    }
+    [...groups.values()].forEach((g, j, all) => {
+      out.push({ key: "hop" + j, kind: "hop", when: g.when, hops: g.hops, days: g.days, n: all.length > 1 ? j + 1 : null });
+      out.push({ key: "hop" + j + "x", kind: "hopOut", when: { after: "hop" + j, days: g.days }, hops: g.hops, days: g.days, n: all.length > 1 ? j + 1 : null });
+    });
+    ((r && r.actions) || []).forEach((a, i) => {
+      const when = a.when && Number.isInteger(a.when.after) ? { after: "act" + a.when.after, days: a.when.days } : a.when;
+      out.push({ key: "act" + i, kind: "custom", when, text: a.text });
+    });
+    return out;
+  }
+
+  // Пора ли действию. ctx: {stage, gravity (°P), days (от начала партии), now, ready: {lo} | null,
+  // state: {key: {fired, done}}} — fired/done из базы (для «через N дней после»).
+  function actionDue(a, ctx) {
+    const w = a.when || {}, si = (s) => STAGES.indexOf(s);
+    if (w.after != null) {
+      const b = ctx.state && ctx.state[w.after], t0 = b && (b.done || b.fired);
+      return t0 != null && ctx.now - t0 >= w.days * 86400e3;
+    }
+    if (w.stage) return ctx.stage != null && si(ctx.stage) >= si(w.stage);
+    if (w.plato != null) return ctx.gravity != null && ctx.gravity <= w.plato;
+    if (w.days != null) return ctx.days != null && ctx.days >= w.days;
+    if (w.before_end_h != null) return (ctx.stage != null && si(ctx.stage) >= si("done")) || (!!ctx.ready && ctx.now >= ctx.ready.lo - w.before_end_h * 3600e3);
+    return false;
+  }
+
+  // Текст напоминания на языке: {title, body}. Один словарь для push (воркер) и для приложения.
+  const ACT_TEXT = {
+    en: { step: ["Recipe step: {t}", "Set {t}."], hop: ["Dry hop{n}", "Add {hops}. Keep for {days} d."], hopOut: ["Dry hop{n} is done", "{hops}: {days} d have passed — take the hops out or bottle."], custom: ["Recipe step", ""], g: "g", d: "d" },
+    ru: { step: ["Шаг рецепта: {t}", "Выставь {t}."], hop: ["Сухое охмеление{n}", "Добавь {hops}. Держать {days} дн."], hopOut: ["Сухое охмеление{n} — время вышло", "{hops}: прошло {days} дн. — достань хмель или разливай."], custom: ["Пора по рецепту", ""], g: "г", d: "дн." },
+    uk: { step: ["Крок рецепта: {t}", "Встанови {t}."], hop: ["Сухе охмелення{n}", "Додай {hops}. Тримати {days} дн."], hopOut: ["Сухе охмелення{n} — час минув", "{hops}: минуло {days} дн. — дістань хміль або розливай."], custom: ["Час за рецептом", ""], g: "г", d: "дн." },
+    es: { step: ["Paso de la receta: {t}", "Pon {t}."], hop: ["Dry hop{n}", "Añade {hops}. Déjalo {days} d."], hopOut: ["Dry hop{n}: tiempo cumplido", "{hops}: han pasado {days} d; saca el lúpulo o embotella."], custom: ["Toca hacer algo de la receta", ""], g: "g", d: "d" },
+  };
+  function actionText(a, lang) {
+    const T = ACT_TEXT[lang] || ACT_TEXT.en;
+    const num = (v) => { const s = String(Math.round(v * 10) / 10); return lang === "en" ? s : s.replace(".", ","); };
+    const fill = (str) => str.replace(/\{(\w+)\}/g, (_, k) =>
+      k === "t" ? (a.temp[0] === a.temp[1] ? `${num(a.temp[0])} °C` : `${num(a.temp[0])}–${num(a.temp[1])} °C`)
+      : k === "hops" ? a.hops.map((h) => `${h.name} ${num(h.g)} ${T.g}`).join(", ")
+      : k === "days" ? num(a.days) : k === "n" ? (a.n ? " " + a.n : "") : "");
+    const [title, body] = T[a.kind] || T.custom;
+    // У шага — заметка рецепта вместо «Выставь …» (температура уже в заголовке).
+    if (a.kind === "step" && loc(a.note, lang)) return { title: fill(title), body: loc(a.note, lang) };
+    return { title: fill(title), body: [fill(body), a.kind === "custom" ? loc(a.text, lang) : ""].filter(Boolean).join(" ").trim() };
   }
 
   const summary = (r) => ({ id: r.id, style: r.style, name: r.name, og: r.og, fg: r.fg, abv: r.abv ?? null, ibu: r.ibu ?? null, ebc: r.ebc ?? null,
@@ -114,5 +200,5 @@
     return { residual: residualCO2(tc), perL, total: perL * liters, bottle: (l) => perL * l, thick: vol > 3.3 };
   }
 
-  globalThis.Recipe = { STAGES, loc, check, summary, range, stepIndex, priming, residualCO2 };
+  globalThis.Recipe = { STAGES, loc, check, summary, range, stepIndex, priming, residualCO2, actions, actionDue, actionText };
 })();

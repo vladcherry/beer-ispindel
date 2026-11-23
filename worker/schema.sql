@@ -121,3 +121,15 @@ CREATE TABLE IF NOT EXISTS batches (
   created INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_batches ON batches (owner, start);
+
+-- Напоминания по рецепту (worker/src/actions.js): что и когда напомнили, что сделано, до какого времени отложено.
+CREATE TABLE IF NOT EXISTS action_state (
+  owner TEXT NOT NULL,
+  batch_start INTEGER NOT NULL,
+  recipe TEXT NOT NULL,       -- lib:<id> или my:<id>
+  key TEXT NOT NULL,          -- действие (Recipe.actions): step1, hop0, hop0x, act2…; _init — первая проверка партии
+  fired INTEGER,
+  done INTEGER,
+  snooze INTEGER,
+  PRIMARY KEY (owner, batch_start, recipe, key)
+);

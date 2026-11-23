@@ -290,6 +290,22 @@ body.is-demo .hero::before, body.is-demo .charts::before {
 .actbar button.main { color: var(--amber-deep); font-weight: 600; }
 .actbar button.main.stop { color: var(--alert); }
 .ended-line { margin: 2px 0 6px; font-size: 14px; color: var(--muted); }
+/* Действия по рецепту в панели партии */
+.ra-box { margin: 10px 0 4px; display: grid; gap: 6px; }
+.ra-box h4 { margin: 0; display: flex; justify-content: space-between; align-items: baseline; font: 600 14px var(--body); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+.ra-box h4 span { text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 13px; }
+.ra { display: flex; gap: 10px; align-items: center; justify-content: space-between; border: 1px solid var(--rule); border-radius: 12px; padding: 9px 11px; background: var(--surface); }
+.ra > div { display: grid; gap: 2px; min-width: 0; }
+.ra b { font-size: 15px; }
+.ra small { color: var(--muted); font-size: 13px; }
+.ra .ra-when { color: var(--amber-deep); font-weight: 600; }
+.ra.due { border-color: var(--amber); background: var(--amber-soft); }
+.ra.focus { box-shadow: 0 0 0 2px var(--amber); }
+.ra.ok b { text-decoration: line-through; color: var(--muted); }
+.ra-done { flex: none; border: 0; border-radius: 10px; padding: 8px 11px; background: var(--amber); color: #fff; font: 600 13.5px var(--body); cursor: pointer; }
+.ra .link { flex: none; font-size: 13px; }
+.ra-donelist summary { cursor: pointer; color: var(--muted); font-size: 13.5px; padding: 2px 0; }
+.ra-donelist .ra { margin-top: 6px; }
 .ended-line .link { font-size: 14px; }
 .actbar button:hover { background: var(--amber-soft); }
 .actbar button:first-child { border-bottom-left-radius: 12px; } .actbar button:last-child { border-bottom-right-radius: 12px; }
@@ -1142,6 +1158,7 @@ body.has-install main { padding-bottom: 220px; }
           <label class="sw-row"><span><b data-i18n="push.ev.silent"></b><small data-i18n="push.ev.silentSub"></small></span><input type="checkbox" class="switch" value="silent"></label>
           <label class="sw-row"><span><b data-i18n="push.ev.battery"></b><small data-i18n="push.ev.batterySub"></small></span><input type="checkbox" class="switch" value="battery"></label>
           <label class="sw-row"><span><b data-i18n="push.ev.done"></b><small data-i18n="push.ev.doneSub"></small></span><input type="checkbox" class="switch" value="done"></label>
+          <label class="sw-row"><span><b data-i18n="push.ev.action"></b><small data-i18n="push.ev.actionSub"></small></span><input type="checkbox" class="switch" value="action"></label>
         </div>
         <button class="secondary" type="button" id="push-test" data-i18n="push.test" hidden></button>
         <small class="note" id="push-msg"></small>
@@ -1550,6 +1567,8 @@ body.has-install main { padding-bottom: 220px; }
       if ("recipe" in data && st.recipe !== data.recipe) { st.recipe = data.recipe; save(); }
       if ("og" in data && (st.og ?? null) !== data.og) { st.og = data.og; save(); }
       if ("end" in data && (st.batchEnd ?? null) !== data.end) { st.batchEnd = data.end; save(); }
+      if ("actions" in data) actState[st.id] = data.actions || {};
+      tellSwApi();
       if ("marks" in data && JSON.stringify(st.marks || []) !== JSON.stringify(data.marks)) { st.marks = data.marks; save(); }
       const recipe = st.recipe ? await loadRecipe(st.recipe, st).catch(() => null) : null;
       // Норма температуры для оповещений — из рецепта (все шаги плана) или стиля; сервер их не знает.
@@ -1827,6 +1846,78 @@ body.has-install main { padding-bottom: 220px; }
     openSheet(`<div class="top-line"><h2>${escapeHtml(t("stage.listTitle"))}</h2>${closeBtn()}</div>${alarm}<ul class="stage-list">${rows}${ahead}</ul>${note}
       <p class="hint">${escapeHtml(t("stage.manualNote"))}</p>${foot}`);
   }
+  // ---------- Действия по рецепту ----------
+  // Список — Recipe.actions (общий с воркером), что уже напомнили и что сделано — с сервера (/api/devices).
+  // Пора ли и когда примерно — считаем здесь по тому же анализу, что и панель партии.
+  const actState = {}; // id стика → {key: {fired, done, snooze}}
+  let focusAction = null, swApiSent = null;
+  function tellSwApi() {
+    const base = apiBase();
+    if (!("serviceWorker" in navigator) || swApiSent === base) return;
+    navigator.serviceWorker.ready.then((reg) => { if (reg.active) { reg.active.postMessage({ type: "api", base }); swApiSent = base; } }).catch(() => {});
+  }
+  const actText = (x) => Recipe.actionText(x, I18N.lang());
+  function whenText(x, all) {
+    const w = x.when || {};
+    if (w.after != null) {
+      const base = all.find((y) => y.key === w.after);
+      return t("ra.when.after", { days: fmtMax1(w.days), what: base ? actText(base).title : "" });
+    }
+    if (w.stage) return t("ra.when.stage", { stage: t("stage." + w.stage) });
+    if (w.plato != null) return t("ra.when.plato", { p: fmtMax1(w.plato) });
+    if (w.days != null) return t("ra.when.days", { n: fmtMax1(w.days) });
+    if (w.before_end_h != null) return t("ra.when.beforeEnd", { h: fmtMax1(w.before_end_h) });
+    return "";
+  }
+  // Примерное время: по дням — точно, по стадии — прогноз стадий, по плотности — по текущей скорости.
+  function actionEta(x, ctx, a) {
+    const w = x.when || {}, st = ctx.state;
+    if (w.after != null) { const b = st[w.after], t0 = b && (b.done || b.fired); return t0 ? t0 + w.days * 86400e3 : null; }
+    if (w.days != null) return ctx.batchStart + w.days * 86400e3;
+    if (w.stage) { const e = a.stageEta && a.stageEta[w.stage]; return e ? e.lo : null; }
+    if (w.plato != null) return ctx.gravity != null && a.rate > 0.05 && ctx.gravity > w.plato ? ctx.now + (ctx.gravity - w.plato) / a.rate * 86400e3 : null;
+    if (w.before_end_h != null) return a.ready ? a.ready.lo - w.before_end_h * 3600e3 : null;
+    return null;
+  }
+  function actionsBlock(st, recipe, a, current, now) {
+    const list = Recipe.actions(recipe);
+    if (!list.length) return "";
+    const state = actState[st.id] || {};
+    const ctx = { stage: a.stage, gravity: current, days: (now - st.batchStart) / 86400e3, now, ready: a.ready || null, state, batchStart: st.batchStart };
+    const done = list.filter((x) => state[x.key] && state[x.key].done);
+    const due = list.filter((x) => !done.includes(x) && ((state[x.key] && state[x.key].fired) || Recipe.actionDue(x, ctx)));
+    const next = list.filter((x) => !done.includes(x) && !due.includes(x))
+      .map((x) => ({ x, eta: actionEta(x, ctx, a) })).sort((p, q) => (p.eta ?? Infinity) - (q.eta ?? Infinity)).slice(0, 2);
+    const row = (x, cls, extra, btns) => {
+      const tx = actText(x);
+      return `<div class="ra ${cls}${focusAction === x.key ? " focus" : ""}" data-ra="${x.key}"><div><b>${escapeHtml(tx.title)}</b>${tx.body ? `<small>${escapeHtml(tx.body)}</small>` : ""}${extra ? `<small class="ra-when">${escapeHtml(extra)}</small>` : ""}</div>${btns || ""}</div>`;
+    };
+    const snoozed = (x) => state[x.key] && state[x.key].snooze && state[x.key].snooze > now;
+    let html = `<div class="ra-box"><h4>${escapeHtml(t("ra.title"))}<span>${escapeHtml(t("ra.progress", { done: done.length, n: list.length }))}</span></h4>`;
+    html += due.map((x) => row(x, "due", snoozed(x) ? t("ra.snoozed", { time: dayTime(state[x.key].snooze) }) : t("ra.now"),
+      `<button type="button" class="ra-done" data-ra-done="${x.key}">✓ ${escapeHtml(t("ra.done"))}</button>`)).join("");
+    html += next.map(({ x, eta }) => row(x, "next", whenText(x, list) + (eta ? ` · ≈ ${eta - now < 86400e3 ? dayTime(eta) : dateShort(eta)}` : ""),
+      `<button type="button" class="link" data-ra-done="${x.key}">${escapeHtml(t("ra.doneEarly"))}</button>`)).join("");
+    if (done.length) html += `<details class="ra-donelist"><summary>${escapeHtml(t("ra.doneList", { n: done.length }))}</summary>${done.map((x) =>
+      row(x, "ok", t("ra.doneAt", { time: dayTime(state[x.key].done) }), `<button type="button" class="link" data-ra-undo="${x.key}">${escapeHtml(t("ra.undo"))}</button>`)).join("")}</details>`;
+    return html + `</div>`;
+  }
+  async function setAction(key, op, btn) {
+    const st = cur();
+    if (btn) { btn.classList.add("loading"); btn.disabled = true; }
+    try {
+      const res = await post("/api/actions", { key, op }, st.access);
+      actState[st.id] = res.actions || {};
+    } catch (e) { notice(escapeHtml(t("ra.error", { message: e.message })), "error"); if (btn) { btn.classList.remove("loading"); btn.disabled = false; } return; }
+    focusAction = null;
+    refresh();
+  }
+  $("batchp").addEventListener("click", (e) => {
+    const d = e.target.closest("[data-ra-done]"), u = e.target.closest("[data-ra-undo]");
+    if (d) setAction(d.dataset.raDone, "done", d);
+    if (u) setAction(u.dataset.raUndo, "undo", u);
+  });
+
   // «Стоп»: партия завершена — сервер больше не проверяет температуру и не шлёт уведомлений по стику,
   // анализ замирает на этом моменте. В историю она уйдёт, когда начнётся новая партия.
   async function stopBatch(btn) {
@@ -2203,6 +2294,7 @@ body.has-install main { padding-bottom: 220px; }
           `<div class="scale"><span>${escapeHtml(t("batch.ogShort", { og: fmt(og, 1) }))}</span><span>${escapeHtml(t("batch.now", { g: fmt(current, 1) }))}</span><span>${escapeHtml(t("batch.target", { fg: fmt(a.fg, 1) }))}</span></div>` +
           (ended ? "" : stageNow(a, style, rstep));
       }
+      if (recipe && !ended && st.id !== "demo") html += actionsBlock(st, recipe, a, current, now);
       // НП по рецепту и фактическая: при разнице больше 1 °P прогноз алкоголя — от фактической.
       if (recipe && og != null) {
         const d = og - recipe.og;
@@ -2685,6 +2777,8 @@ body.has-install main { padding-bottom: 220px; }
     if (r.boil_min) html += sec(t("rc.boil"), `${r.boil_min} ${t("unit.min")}`, []);
     html += sec(t("rc.plan"), "", r.fermentation.map((x) => [`${tempText(x.temp)} · ${untilText(x.until)}`, ""]).concat([]));
     html += `<ul class="rc-notes">${r.fermentation.filter((x) => x.note).map((x) => `<li>${escapeHtml(rloc(x.note))}</li>`).join("")}</ul>`;
+    const acts = Recipe.actions(r);
+    if (acts.length) html += sec(t("ra.title"), t("ra.count", { n: acts.length }), acts.map((x) => [actText(x).title, whenText(x, acts)]));
     if (r.priming) {
       html += `<div class="rc-sec"><h4>${escapeHtml(t("rc.carb"))}<span>${escapeHtml(t("prime.vol", { v: fmtMax1(r.priming.vol_co2) }))}</span></h4></div>` +
         primingHtml("rc", { liters: Math.max(1, liters - 1), vol: r.priming.vol_co2, tc: 20, sugar: r.priming.sugar || "sucrose" }, t("prime.tcRecipe"));
@@ -4008,6 +4102,7 @@ body.has-install main { padding-bottom: 220px; }
   const ALERT_KINDS = {
     tempHigh: ["bad", "temp", "temp"], tempLow: ["bad", "temp", "temp"], tempOk: ["ok", "temp", "check"],
     silent: ["warn", "link", "nolink"], back: ["info", "link", "check"], battery: ["warn", "link", "battery"], done: ["info", "ferm", "beer"],
+    action: ["info", "ferm", "beer"],
   };
   const ALERT_ICONS = {
     temp: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0z"/><path d="M12 9v8"/></svg>`,
@@ -4039,6 +4134,8 @@ body.has-install main { padding-bottom: 220px; }
   }
   function alertText(a) {
     const p = { ...a.params };
+    // Напоминание по рецепту: тексты сервер присылает сразу на всех языках.
+    if (a.key === "action") return { title: rloc(p.title), body: rloc(p.body) };
     for (const k of ["t", "lo", "hi"]) if (typeof p[k] === "number") p[k] = fmtMax1(Math.round(p[k] * 10) / 10);
     return { title: t(`alert.${a.key}.title`, p), body: t(`alert.${a.key}.body`, p) };
   }
@@ -4156,7 +4253,7 @@ body.has-install main { padding-bottom: 220px; }
     try {
       if (await Notification.requestPermission() !== "granted") { syncPush(); return; }
       const sub = await pushSub(true);
-      const { events } = await pushSave(sub, ["temp", "silent", "battery", "done"]);
+      const { events } = await pushSave(sub, ["temp", "silent", "battery", "done", "action"]);
       showPushState(true, events);
     } catch (err) {
       $("push-msg").textContent = t("push.fail", { message: err.message });
@@ -4505,7 +4602,7 @@ body.has-install main { padding-bottom: 220px; }
   syncRanges();
   (async () => {
     // Нажали на уведомление: открываем приложение на его стике.
-    const fromPush = new URLSearchParams(location.search).get("stick");
+    const qs = new URLSearchParams(location.search), fromPush = qs.get("stick");
     if (fromPush) {
       history.replaceState(null, "", location.pathname + location.hash);
       if (cfg.sticks.some((x) => x.id === fromPush)) { cfg.current = fromPush; cfg.device = ""; save(); }
@@ -4513,6 +4610,11 @@ body.has-install main { padding-bottom: 220px; }
     renderBell();
     await handleJoin();
     await migrateLegacy();
+    // Из уведомления по рецепту: кнопка «Сделано»/«Напомнить», если service worker не смог отметить сам.
+    const act = qs.get("act"), op = qs.get("op");
+    if (fromPush && act && ["done", "snooze"].includes(op) && cur() && cur().id === fromPush) await setAction(act, op).catch(() => {});
+    if (act) focusAction = act;
+    tellSwApi();
     refresh();
   })();
   setInterval(() => { if (!document.hidden) refresh(); }, 60e3);

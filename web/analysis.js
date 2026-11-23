@@ -368,3 +368,5 @@ const Brew = (() => {
 
   return { STYLES, byId, analyze, abv, sgFromPlato };
 })();
+// Тот же разбор нужен воркеру (напоминания по рецепту): там скрипт подключается как модуль.
+globalThis.Brew = Brew;

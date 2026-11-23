@@ -8,6 +8,8 @@ const VERSION = "v2";
 const SHELL = `shell-${VERSION}`;
 const STATIC = `static-${VERSION}`;
 const DATA = "data-v3";
+// Адрес воркера для кнопок в уведомлениях: его сообщает страница (в service worker нет localStorage).
+const META = "meta-v1";
 
 const SHELL_FILES = [
   "./",
@@ -39,7 +41,7 @@ self.addEventListener("install", (event) => {
 });
 
 self.addEventListener("activate", (event) => {
-  const keep = [SHELL, STATIC, DATA];
+  const keep = [SHELL, STATIC, DATA, META];
   event.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys.filter((k) => !keep.includes(k)).map((k) => caches.delete(k))))
@@ -129,15 +131,42 @@ async function data(req, url) {
 self.addEventListener("push", (event) => {
   let d = {};
   try { d = event.data ? event.data.json() : {}; } catch { d = { body: event.data && event.data.text() }; }
+  // Напоминание по рецепту — с кнопками «Сделано» и «Напомнить через 2 ч» (где браузер их показывает).
   event.waitUntil(self.registration.showNotification(d.title || "iSpindel", {
-    body: d.body || "", tag: d.tag, renotify: !!d.tag, icon: "./icons/icon-192.png", badge: "./icons/badge-96.png", data: { url: d.url || "./" },
+    body: d.body || "", tag: d.tag, renotify: !!d.tag, icon: "./icons/icon-192.png", badge: "./icons/badge-96.png",
+    actions: Array.isArray(d.actions) ? d.actions.slice(0, 2) : undefined, data: { url: d.url || "./", ack: d.ack || null },
   }));
 });
 
+self.addEventListener("message", (event) => {
+  const m = event.data || {};
+  if (m.type === "api" && typeof m.base === "string") event.waitUntil(caches.open(META).then((c) => c.put("./api-base", new Response(m.base))));
+});
+
+// Кнопка в уведомлении: отметить на сервере по подписи из уведомления. Не вышло (нет адреса, нет сети) —
+// открываем приложение, оно отметит само.
+async function ack(data, op) {
+  try {
+    const hit = await (await caches.open(META)).match("./api-base");
+    const base = hit && (await hit.text());
+    if (!base) return false;
+    const res = await fetch(base.replace(/\/+$/, "") + "/api/actions/ack", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...data.ack, op }),
+    });
+    return res.ok;
+  } catch { return false; }
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const url = new URL((event.notification.data && event.notification.data.url) || "./", self.registration.scope).href;
+  const data = event.notification.data || {};
+  const op = event.action === "done" || event.action === "snooze" ? event.action : null;
+  let url = new URL(data.url || "./", self.registration.scope).href;
   event.waitUntil((async () => {
+    if (op && data.ack) {
+      if (await ack(data, op)) return;
+      url += (url.includes("?") ? "&" : "?") + "op=" + op;
+    }
     const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const win = wins.find((w) => w.url.startsWith(self.registration.scope));
     if (win) { await win.focus(); return win.navigate(url).catch(() => {}); }

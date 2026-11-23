@@ -1,6 +1,7 @@
 // Проверка встроенной библиотеки рецептов: node scripts/check-recipes.mjs [--write]
 //   каждый web/recipes/<id>.json — по правилам web/recipe.js (те же, что у воркера), стиль есть
-//   в web/analysis.js, алкоголь сходится с НП/КП; web/recipes/index.json — краткий список всех файлов.
+//   в web/analysis.js, алкоголь сходится с НП/КП; web/recipes/index.json — краткий список всех файлов;
+//   worker/src/library.js подключает каждый файл (по ним воркер напоминает о действиях рецепта).
 //   --write пересобирает index.json вместо проверки.
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -35,6 +36,15 @@ for (const [what, patch] of [["unknown style", { style: "no-such-style" }], ["og
   ["bad until", { fermentation: [{ until: { hours: 3 }, temp: [18, 19] }] }]]) {
   if (!Recipe.check({ ...good, ...patch }, styleIds).length) problems.push(`self-test: "${what}" was not rejected`);
 }
+
+for (const [what, patch] of [["bad action when", { actions: [{ when: { hours: 3 }, text: { en: "x" } }] }], ["action without text", { actions: [{ when: { stage: "done" } }] }]]) {
+  if (!Recipe.check({ ...good, ...patch }, styleIds).length) problems.push(`self-test: "${what}" was not rejected`);
+}
+if (Recipe.check({ ...good, actions: [{ when: { before_end_h: 24 }, text: { en: "Cold brew" } }, { when: { after: 0, days: 2 }, text: { en: "x" } }] }, styleIds).length) problems.push("self-test: good actions were rejected");
+
+// Воркер напоминает по рецептам библиотеки — каждый файл должен быть подключён в worker/src/library.js.
+const lib = readFileSync(join(root, "worker/src/library.js"), "utf8");
+for (const f of files) if (!lib.includes(`web/recipes/${f}"`)) problems.push(`worker/src/library.js doesn't import web/recipes/${f}`);
 
 const text = JSON.stringify(index, null, 1) + "\n";
 if (process.argv.includes("--write")) {

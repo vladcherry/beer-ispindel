@@ -4,6 +4,8 @@
 //   POST /api/share         — новый ключ доступа к тому же стику (для ссылки «Поделиться»)
 //   POST /api/batch         — {start, end, style, fg, og, range, recipe, marks, keep?, archive?}: партия, общая для всех, у кого есть доступ;
 //                             новое начало без keep переносит прежнюю партию в историю (archive — её итоги от приложения)
+//   POST /api/actions       — {key, op: done|undo|snooze}: действие по рецепту текущей партии
+//   POST /api/actions/ack   — {s, b, r, k, sig, op}: кнопка «Сделано»/«Напомнить» прямо в уведомлении (по подписи)
 //   GET  /api/batches       — история варок; DELETE /api/batches/<id> — удалить запись (админ)
 //   POST /api/formula       — {formula: "…" | ""}: полином плотности по наклону, тоже общий для стика
 //   POST /api/units         — {units: "auto" | "P" | "SG"}: в чём iSpindel (или формула) считает плотность
@@ -46,12 +48,15 @@ const TOKEN_MAX = 64;
 
 import { onReading, onSchedule, pushApi, alertsList, vapidKeys } from "./push.js";
 import { archiveBatch, batchesApi } from "./batches.js";
+import { checkActions, actionsApi, ackApi, actionsState } from "./actions.js";
 import { aiState, aiConfig, aiTest, aiAsk, aiImport } from "./ai.js";
 import { recipesApi } from "./recipes.js";
 
 export default {
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(ensureSchema(env).then(() => onSchedule(env)));
+    // Напоминания по рецепту — раз в час (разбор партии читает все её замеры).
+    ctx.waitUntil(ensureSchema(env).then(() => onSchedule(env))
+      .then(() => new Date().getUTCMinutes() < 15 || env.ACTIONS_EVERY_RUN ? checkActions(env) : null));
   },
 
   async fetch(request, env, ctx) {
@@ -116,6 +121,12 @@ export default {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
         if (!stick) return json({ error: "unknown access key" }, 401, cors);
         return await recipesApi(request, env, stick, url, json, cors);
+      }
+      if (request.method === "POST" && url.pathname === "/api/actions/ack") return await ackApi(request, env, json, cors);
+      if (request.method === "POST" && url.pathname === "/api/actions") {
+        const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
+        if (!stick) return json({ error: "unknown access key" }, 401, cors);
+        return await actionsApi(request, env, stick, json, cors);
       }
       if (url.pathname === "/api/batches" || url.pathname.startsWith("/api/batches/")) {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
@@ -338,7 +349,7 @@ async function register(request, env, cors) {
 
 // Миграции выполняются один раз: номер версии схемы лежит в таблице meta, и дальше
 // каждый новый экземпляр воркера тратит на проверку одно чтение, а не обход таблиц.
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 let schemaReady = false;
 async function ensureSchema(env) {
   if (schemaReady) return;
@@ -416,6 +427,12 @@ async function ensureSchema(env) {
       id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, style TEXT, recipe TEXT,
       name TEXT, og REAL, fg REAL, abv REAL, fg_target REAL, stage TEXT, created INTEGER)`),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_batches ON batches (owner, start)"),
+    // Напоминания по рецепту: что и когда напомнили, что сделано, до какого времени отложено.
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS action_state (
+      owner TEXT NOT NULL, batch_start INTEGER NOT NULL, recipe TEXT NOT NULL, key TEXT NOT NULL,
+      fired INTEGER, done INTEGER, snooze INTEGER, PRIMARY KEY (owner, batch_start, recipe, key))`),
+    // Новое событие для уже включённых уведомлений — включено (один раз, при переходе на версию 17).
+    ...(ver && Number(ver.v) < 17 ? [env.DB.prepare("UPDATE push_subs SET events = events || ',action' WHERE events IS NOT NULL AND events != ''")] : []),
     env.DB.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('schema', ?1)").bind(String(SCHEMA_VERSION)),
   );
   await env.DB.batch(fixes);
@@ -571,7 +588,7 @@ async function devices(env, stick, cors) {
      FROM latest WHERE owner = ?1 ORDER BY device`
   ).bind(owner).all();
   return json({ stick: stick.id, batch_start: stick.batch_start ?? null, formula: stick.formula ?? "", units: stick.units || "auto", t_offset: stick.t_offset ?? 0,
-    style: stick.style ?? null, fg: stick.fg_target ?? null, og: stick.og_manual ?? null, end: stick.batch_end ?? null, recipe: stick.recipe ?? null, marks: stick.stage_marks ? JSON.parse(stick.stage_marks) : [], range: stick.t_lo != null ? [stick.t_lo, stick.t_hi] : null, admin: stick.key_kind === "owner", devices: results }, 200, cors);
+    style: stick.style ?? null, fg: stick.fg_target ?? null, og: stick.og_manual ?? null, end: stick.batch_end ?? null, recipe: stick.recipe ?? null, marks: stick.stage_marks ? JSON.parse(stick.stage_marks) : [], range: stick.t_lo != null ? [stick.t_lo, stick.t_hi] : null, admin: stick.key_kind === "owner", actions: await actionsState(env, stick), devices: results }, 200, cors);
 }
 
 // История. ?after=ts — только новые строки после ts (приложение так догружает раз в минуту).

@@ -9,8 +9,9 @@
 //   silent  — нет данных дольше трёх интервалов (не меньше 45 мин); и снова на связи
 //   battery — заряд 20 % и ниже (снова — после подзарядки выше 30 %)
 //   done    — наклон двое суток почти не меняется: брожение, похоже, закончилось (раз за партию)
+//   action  — пора сделать что-то по рецепту партии (actions.js): сухое охмеление, следующий шаг и т. п.
 
-export const EVENTS = ["temp", "silent", "battery", "done"];
+export const EVENTS = ["temp", "silent", "battery", "done", "action"];
 const TEMP_EDGE = 0.5;
 const TEMP_REPEAT_MS = 3 * 3600e3;
 const SILENT_MIN_MS = 45 * 60e3;
@@ -114,6 +115,7 @@ const TEXTS = {
     battery: ["{name}: battery {p}%", "Time to charge the iSpindel."],
     done: ["{name}: fermentation seems finished", "The tilt has barely changed for two days. Check the gravity — you can cool the beer."],
     test: ["Notifications work", "This is how alerts about {name} will look."],
+    action: ["{name}: {title}", "{body}"],
   },
   ru: {
     tempHigh: ["{name}: слишком тепло", "{t} °C при норме {lo}–{hi} °C."],
@@ -124,6 +126,7 @@ const TEXTS = {
     battery: ["{name}: батарея {p}%", "Пора зарядить iSpindel."],
     done: ["{name}: брожение, похоже, закончилось", "Наклон почти не меняется двое суток. Проверь плотность — можно охлаждать."],
     test: ["Уведомления работают", "Так будут выглядеть оповещения о «{name}»."],
+    action: ["{name}: {title}", "{body}"],
   },
   uk: {
     tempHigh: ["{name}: надто тепло", "{t} °C при нормі {lo}–{hi} °C."],
@@ -134,6 +137,7 @@ const TEXTS = {
     battery: ["{name}: батарея {p}%", "Час зарядити iSpindel."],
     done: ["{name}: бродіння, схоже, завершилося", "Нахил майже не змінюється дві доби. Перевір густину — можна охолоджувати."],
     test: ["Сповіщення працюють", "Так виглядатимуть сповіщення про «{name}»."],
+    action: ["{name}: {title}", "{body}"],
   },
   es: {
     tempHigh: ["{name}: demasiado caliente", "{t} °C, el rango es {lo}–{hi} °C."],
@@ -144,6 +148,7 @@ const TEXTS = {
     battery: ["{name}: batería {p}%", "Es hora de cargar el iSpindel."],
     done: ["{name}: la fermentación parece terminada", "La inclinación casi no cambia desde hace dos días. Comprueba la densidad: puedes enfriar."],
     test: ["Las notificaciones funcionan", "Así se verán los avisos sobre «{name}»."],
+    action: ["{name}: {title}", "{body}"],
   },
 };
 const fmt1 = (v, lang) => (Math.round(v * 10) / 10).toLocaleString(lang === "uk" ? "uk-UA" : lang, { maximumFractionDigits: 1 });
@@ -151,13 +156,16 @@ function compose(lang, key, params) {
   const pair = (TEXTS[lang] || TEXTS.en)[key];
   const fill = (s) => s.replace(/\{(\w+)\}/g, (_, k) => {
     const v = params[k];
+    // Тексты по рецепту приходят сразу на всех языках: {en, ru, uk, es}.
+    if (v && typeof v === "object") return String(v[lang] ?? v.en ?? "");
     return typeof v === "number" ? fmt1(v, lang) : String(v ?? "");
   });
   return { title: fill(pair[0]), body: fill(pair[1]) };
 }
 
 // Записать событие в журнал стика (его видят все в приложении) и разослать подпискам, где оно включено.
-export async function notify(env, stick, event, key, params, tag) {
+// extra(sub) — дополнительные поля сообщения для этой подписки (кнопки, адрес).
+export async function notify(env, stick, event, key, params, tag, extra) {
   await env.DB.prepare("INSERT INTO alert_log (token_hash, ts, event, key, params) VALUES (?1, ?2, ?3, ?4, ?5)")
     .bind(stick.hash, Date.now(), event, key, JSON.stringify(params)).run();
   const { results } = await env.DB.prepare(
@@ -165,7 +173,7 @@ export async function notify(env, stick, event, key, params, tag) {
   ).bind(stick.hash).all();
   const subs = results.filter((s) => (s.events || "").split(",").includes(event));
   await Promise.allSettled(subs.map((s) => sendPush(env, s, {
-    ...compose(s.lang, key, params), tag: `${stick.id}-${tag || event}`, url: `./?stick=${encodeURIComponent(stick.id)}`,
+    ...compose(s.lang, key, params), tag: `${stick.id}-${tag || event}`, url: `./?stick=${encodeURIComponent(stick.id)}`, ...(extra ? extra(s) : {}),
   }).catch((e) => console.error("push", e))));
   return subs.length;
 }

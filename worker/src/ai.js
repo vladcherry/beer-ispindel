@@ -152,11 +152,12 @@ Recipe JSON, format v1 (units: °P, °C, L, kg, g):
 {"v":1,"id":"latin-kebab-case","style":one of ${JSON.stringify(styles)} (closest match),"name":{"${lang}":"...","en":"..."},"batch_l":L,"efficiency":0.72,"boil_min":60,"og":°P,"fg":°P,"abv":%,"ibu":n,"ebc":n,
 "water":{"mash_l":L,"sparge_l":L,"preboil_l":L},
 "fermentables":[{"name":{"${lang}":"...","en":"..."},"kg":n,"type":"grain|adjunct|sugar"}],
-"hops":[{"name":"product name","g":n,"alpha":%,"use":"boil|first_wort|whirlpool|dry","min":n (boil, whirlpool),"days":n (dry)}],
+"hops":[{"name":"product name","g":n,"alpha":%,"use":"boil|first_wort|whirlpool|dry","min":n (boil, whirlpool),"days":n (dry: how long it stays),"at_day":n | "at_plato":n | "at_stage":"active|slowing|checking|done" (dry: when to add — one of them)}],
 "other":[{"name":{"${lang}":"..."},"g":n,"use":"mash|boil|bottling","min":n?}],
 "yeast":{"name":"product name","amount":"1 × 11.5 g"},"mash":[{"temp":°C,"min":n}],
 "fermentation":[{"until":{"stage":"lag|active|slowing|checking|done|ready"} or {"plato":n} or {"days":n},"temp":[lo,hi],"note":{"${lang}":"..."}}],
-"priming":{"vol_co2":n,"sugar":"sucrose|dextrose"},"notes":{"${lang}":"..."}}
+"priming":{"vol_co2":n,"sugar":"sucrose|dextrose"},"notes":{"${lang}":"..."},
+"actions":[{"when":{"stage":"..."} or {"plato":n} or {"days":n (day from the start)} or {"before_end_h":n (hours before fermentation ends, e.g. 24 for "a day before bottling")} or {"after":i (index in this list),"days":n},"text":{"${lang}":"short imperative ≤200 chars"}}]}
 Rules:
 - Take numbers from the file; do not invent a different recipe. Convert units: SG to °P (°P = 259 − 259/SG), °F to °C, lb/oz to kg/g, gal to L. For a range take the middle.
 - batch_l is the volume into the fermenter if the file gives it, otherwise the final volume.
@@ -165,6 +166,7 @@ Rules:
 - 1-4 fermentation steps in order; until "done" for the last active step unless the file says otherwise.
 - A variant of a recipe (e.g. "variant without lactose", "alternative with oats") is a SEPARATE recipe. Never mix a variant's ingredients or steps into the main recipe: the main recipe uses only its main version.
 - Process details that do not fit the fields (mash steps rationale, dry-hop timing, serving advice) go briefly into step notes (≤300 chars each) and "notes" (≤1500 chars).
+- Actions: things the brewer must do during fermentation or right before bottling that the app should remind about (e.g. cold-brew coffee a day before bottling, add vanilla at the end, take the hops out). Dry hops go to "hops" with their timing, temperature changes go to "fermentation" steps — never repeat those as actions. No actions for brew day.
 - Ignore shopping lists, prices and shop names.`;
 }
 
@@ -222,7 +224,8 @@ export async function aiImport(request, env, stick, json, cors) {
     if ("notes" in r) r.notes = txt(r.notes, 2000);
     if (Array.isArray(r.fermentation)) r.fermentation.forEach((s) => { if (s && "note" in s) s.note = txt(s.note, 300); });
     for (const k of ["fermentables", "other"]) if (Array.isArray(r[k])) r[k].forEach((x) => { if (x && typeof x.name === "string") x.name = x.name.slice(0, 120); else if (x) x.name = txt(x.name, 120); });
-    for (const k of ["fermentables", "hops", "other", "mash"]) if (r[k] == null || (Array.isArray(r[k]) && !r[k].length)) delete r[k];
+    if (Array.isArray(r.actions)) r.actions.forEach((x) => { if (x) x.text = txt(x.text, 300); });
+    for (const k of ["fermentables", "hops", "other", "mash", "actions"]) if (r[k] == null || (Array.isArray(r[k]) && !r[k].length)) delete r[k];
     return r;
   };
   const check = (r) => globalThis.Recipe.check(tidy(r), styles.length ? styles : null);
