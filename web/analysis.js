@@ -55,6 +55,20 @@ const Brew = (() => {
   const SETTLE = 6 * H; // первые часы партии сусло выходит на температуру брожения
 
   function median(a) {
+    // До трёх значений (окно ±1,5 ч по часовым точкам — обычный случай) — без копии и сортировки.
+    if (a.length <= 3) {
+      let n = 0, p, q, r;
+      for (let i = 0; i < a.length; i++) {
+        const x = a[i];
+        if (x == null || !Number.isFinite(x)) continue;
+        if (n === 0) p = x; else if (n === 1) q = x; else r = x;
+        n++;
+      }
+      if (n === 0) return null;
+      if (n === 1) return p;
+      if (n === 2) return (p + q) / 2;
+      return p > q ? (q > r ? q : p > r ? r : p) : (p > r ? p : q > r ? r : q);
+    }
     const v = a.filter((x) => x != null && Number.isFinite(x)).sort((x, y) => x - y);
     if (!v.length) return null;
     const m = v.length >> 1;
@@ -88,9 +102,14 @@ const Brew = (() => {
     return out;
   }
 
-  // Значение около момента t (медиана в окне ±1,5 ч), или null.
+  // Значение около момента t (медиана в окне ±1,5 ч), или null. Ряд отсортирован по времени, поэтому
+  // начало окна ищем делением пополам: разбор длинной партии — тысячи таких вызовов (в воркере счёт CPU на мс).
   function at(series, t, win = 1.5 * H) {
-    return median(series.filter((p) => Math.abs(p.t - t) <= win).map((p) => p.v));
+    let lo = 0, hi = series.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (series[m].t < t - win) lo = m + 1; else hi = m; }
+    const v = [];
+    for (let i = lo; i < series.length && series[i].t <= t + win; i++) v.push(series[i].v);
+    return median(v);
   }
 
   /* Стадии брожения по часовой (уже без всплесков) плотности с начала партии.
@@ -113,13 +132,20 @@ const Brew = (() => {
       return before == null ? null : (before - p.v) * DAY / w;
     };
     // Сколько часов плотность стоит: идём назад, пока размах (по медиане из 3 точек) меньше 0,2 °P.
-    const smooth = series.map((p, i) => median(series.slice(Math.max(0, i - 1), i + 2).map((q) => q.v)));
+    const smooth = series.map((p, i) => {
+      const w = [p.v];
+      if (i > 0) w.push(series[i - 1].v);
+      if (i + 1 < series.length) w.push(series[i + 1].v);
+      return median(w);
+    });
     const stableHours = (i) => {
       let lo = smooth[i], hi = smooth[i], j = i;
       while (j > 0) {
         const v = smooth[j - 1];
         if (Math.max(hi, v) - Math.min(lo, v) >= 0.2) break;
         lo = Math.min(lo, v); hi = Math.max(hi, v); j--;
+        // Дольше CONFIRM_H не важно, сколько именно: дальше назад не идём.
+        if (series[i].t - series[j].t >= CONFIRM_H * H) break;
       }
       return (series[i].t - series[j].t) / H;
     };
@@ -287,7 +313,12 @@ const Brew = (() => {
     if (status === 'lag') say('gravity', 'ok', 'an.grav.lag', { hours: Math.round(ageDays * 24) });
     if (status === 'noStart') say('gravity', 'bad', 'an.grav.noStart', { days: round1(ageDays) });
     if (status === 'active') say('gravity', 'ok', 'an.grav.active', { rate: round1(rate) });
-    if (status === 'slowing') say('gravity', 'ok', 'an.grav.slowing', { rate: round1(rate), peak: round1(res.peak.rate) });
+    // Стадию «затухание» можно отметить вручную или получить по доле сброженного, когда пика скорости ещё нет
+    // (мало данных за сутки) — тогда пишем как про обычное брожение, без сравнения с пиком.
+    if (status === 'slowing') {
+      if (res.peak && rate != null) say('gravity', 'ok', 'an.grav.slowing', { rate: round1(rate), peak: round1(res.peak.rate) });
+      else if (rate != null) say('gravity', 'ok', 'an.grav.active', { rate: round1(rate) });
+    }
     if (status === 'stalled') say('gravity', batchStart && ageDays > 3 ? 'bad' : 'warn', 'an.grav.stalled', { g: round1(g), fg: round1(fg) });
     if (status === 'done') say('gravity', 'ok', 'an.grav.done', { g: round1(g) });
     if (status === 'checking') say('gravity', 'ok', 'an.grav.checking', { g: round1(g), h: res.checkingLeft ?? 48 });

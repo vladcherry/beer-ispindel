@@ -46,17 +46,31 @@ const GAP_TOLERANCE_MS = 2 * 1000;
 const TOKEN_MIN = 8;
 const TOKEN_MAX = 64;
 
-import { onReading, onSchedule, pushApi, alertsList, vapidKeys } from "./push.js";
+import { onReading, onSchedule, pushApi, alertsList, vapidPublic } from "./push.js";
 import { archiveBatch, batchesApi } from "./batches.js";
-import { checkActions, actionsApi, ackApi, actionsState } from "./actions.js";
-import { aiState, aiConfig, aiTest, aiAsk, aiImport } from "./ai.js";
-import { recipesApi } from "./recipes.js";
+import { actionsState } from "./action-state.js";
+import { aiState, aiConfig, aiTest, aiAsk } from "./ai.js";
+
+// Лимит CPU на вызов — миллисекунды, а большинство вызовов — приём показания и опрос из приложения.
+// Поэтому всё, что тянет разбор партии и правила рецептов (web/analysis.js, web/recipe.js, рецепты
+// библиотеки), подключается только там, где нужно: модуль выполняется при первом обращении.
+const lazy = {
+  actions: () => import("./actions.js"),
+  recipes: () => import("./recipes.js"),
+  aiImport: () => import("./ai-import.js"),
+};
 
 export default {
+  // Каждые 15 минут. Схема базы проверяется и обновляется только здесь — не на запросах.
   async scheduled(event, env, ctx) {
-    // Напоминания по рецепту — раз в час (разбор партии читает все её замеры).
-    ctx.waitUntil(ensureSchema(env).then(() => onSchedule(env))
-      .then(() => new Date().getUTCMinutes() < 15 || env.ACTIONS_EVERY_RUN ? checkActions(env) : null));
+    ctx.waitUntil((async () => {
+      await ensureSchema(env);
+      const now = Date.now();
+      await onSchedule(env, now);
+      // Напоминания по рецепту: стик проверяется раз в час, в свою четверть часа.
+      const { checkActions } = await lazy.actions();
+      await checkActions(env, now, env.ACTIONS_EVERY_RUN ? null : Math.floor(new Date(now).getUTCMinutes() / 15));
+    })());
   },
 
   async fetch(request, env, ctx) {
@@ -68,8 +82,6 @@ export default {
     }
 
     try {
-      await ensureSchema(env);
-
       if (request.method === "POST" && url.pathname === "/api/register") {
         return await register(request, env, cors);
       }
@@ -102,7 +114,7 @@ export default {
         return await clearHistory(env, stick, cors);
       }
       if (request.method === "GET" && url.pathname === "/api/push/key") {
-        return json({ key: (await vapidKeys(env)).pub }, 200, cors);
+        return json({ key: await vapidPublic(env) }, 200, cors);
       }
       if (request.method === "POST" && url.pathname.startsWith("/api/push/")) {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
@@ -113,20 +125,20 @@ export default {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
         if (!stick) return json({ error: "unknown access key" }, 401, cors);
         if (url.pathname === "/api/ai/ask") return await aiAsk(request, env, stick, json, cors);
-        if (url.pathname === "/api/ai/import") return await aiImport(request, env, stick, json, cors);
+        if (url.pathname === "/api/ai/import") return await (await lazy.aiImport()).aiImport(request, env, stick, json, cors);
         if (url.pathname === "/api/ai/config") return await aiConfig(request, env, stick, json, cors);
         if (url.pathname === "/api/ai/test") return await aiTest(env, stick, json, cors);
       }
       if (url.pathname === "/api/recipes" || url.pathname.startsWith("/api/recipes/")) {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
         if (!stick) return json({ error: "unknown access key" }, 401, cors);
-        return await recipesApi(request, env, stick, url, json, cors);
+        return await (await lazy.recipes()).recipesApi(request, env, stick, url, json, cors);
       }
-      if (request.method === "POST" && url.pathname === "/api/actions/ack") return await ackApi(request, env, json, cors);
+      if (request.method === "POST" && url.pathname === "/api/actions/ack") return await (await lazy.actions()).ackApi(request, env, json, cors);
       if (request.method === "POST" && url.pathname === "/api/actions") {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
         if (!stick) return json({ error: "unknown access key" }, 401, cors);
-        return await actionsApi(request, env, stick, json, cors);
+        return await (await lazy.actions()).actionsApi(request, env, stick, json, cors);
       }
       if (url.pathname === "/api/batches" || url.pathname.startsWith("/api/batches/")) {
         const stick = await stickByAccess(env, request.headers.get("X-Access"), request);
@@ -189,16 +201,29 @@ export default {
       return json({ error: "Not found" }, 404, cors);
     } catch (err) {
       console.error(err);
-      return json({ error: String(err && err.message || err) }, 500, cors);
+      const message = String(err && err.message || err);
+      // Схему обновляет cron (не позже чем через 15 минут после выкладки). Если запрос пришёл раньше и
+      // упёрся в ещё не созданную таблицу или колонку — 503, а обновление запускаем уже после ответа,
+      // чтобы следующий запрос прошёл.
+      if (/no such (table|column)|has no column named/i.test(message)) {
+        ctx.waitUntil(ensureSchema(env).catch((e) => console.error("schema", e)));
+        return json({ error: "the database is being updated, try again in a minute", code: "schema" }, 503, { ...cors, "Retry-After": "60" });
+      }
+      return json({ error: message }, 500, cors);
     }
   },
 };
 
 // ---------- Токены ----------
 
+// Вызывается на каждом запросе с токеном или ключом доступа — hex через готовую таблицу.
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+const utf8 = new TextEncoder();
 async function sha256(s) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode(s)));
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += HEX[bytes[i]];
+  return out;
 }
 
 function tokenProblem(token) {

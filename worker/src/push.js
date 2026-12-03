@@ -30,9 +30,23 @@ const concat = (...parts) => {
 };
 
 // ---------- Ключи VAPID ----------
-let vapid = null;
-export async function vapidKeys(env) {
-  if (vapid) return vapid;
+// Кэш — обещаниями: рассылка по нескольким подпискам идёт параллельно, и без этого каждая читала бы ключ
+// из базы и импортировала его заново. Открытый ключ (его просит приложение) отдаём без импорта закрытого.
+let vapidRow = null, vapid = null;
+function vapidStored(env) {
+  if (!vapidRow) { vapidRow = loadVapid(env); vapidRow.catch(() => { vapidRow = null; }); }
+  return vapidRow;
+}
+export async function vapidPublic(env) { return (await vapidStored(env)).pub; }
+export function vapidKeys(env) {
+  if (!vapid) {
+    vapid = vapidStored(env).then(async ({ pub, jwk }) =>
+      ({ pub, priv: await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) }));
+    vapid.catch(() => { vapid = null; });
+  }
+  return vapid;
+}
+async function loadVapid(env) {
   let row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'vapid'").first();
   if (!row) {
     const kp = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
@@ -42,18 +56,26 @@ export async function vapidKeys(env) {
     await env.DB.prepare("INSERT OR IGNORE INTO meta (k, v) VALUES ('vapid', ?1)").bind(JSON.stringify({ pub, jwk })).run();
     row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'vapid'").first();
   }
-  const { pub, jwk } = JSON.parse(row.v);
-  const priv = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
-  vapid = { pub, priv };
-  return vapid;
+  return JSON.parse(row.v);
 }
 
-async function vapidAuth(endpoint, keys, subject) {
+// Заголовок Authorization зависит только от сервиса доставки (aud — origin его адреса), а не от подписки:
+// подписываем один раз на сервис и держим, пока экземпляр воркера жив и до конца срока больше часа.
+// В кэше — обещание: рассылка идёт параллельно, и все подписки одного сервиса ждут одну подпись.
+const VAPID_TTL_S = 12 * 3600;
+const authCache = new Map(); // origin → { exp, header: Promise<string> }
+function vapidAuth(endpoint, keys, subject) {
+  const aud = new URL(endpoint).origin, now = Math.floor(Date.now() / 1000);
+  const hit = authCache.get(aud);
+  if (hit && hit.exp - now > 3600) return hit.header;
+  const exp = now + VAPID_TTL_S;
   const part = (obj) => b64u.enc(enc.encode(JSON.stringify(obj)));
-  const unsigned = part({ typ: "JWT", alg: "ES256" }) + "." +
-    part({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: subject });
-  const sig = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.priv, enc.encode(unsigned));
-  return `vapid t=${unsigned}.${b64u.enc(sig)}, k=${keys.pub}`;
+  const unsigned = part({ typ: "JWT", alg: "ES256" }) + "." + part({ aud, exp, sub: subject });
+  const header = crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keys.priv, enc.encode(unsigned))
+    .then((sig) => `vapid t=${unsigned}.${b64u.enc(sig)}, k=${keys.pub}`);
+  authCache.set(aud, { exp, header });
+  header.catch(() => authCache.delete(aud));
+  return header;
 }
 
 // ---------- Шифрование (aes128gcm, одна запись) ----------
@@ -151,7 +173,12 @@ const TEXTS = {
     action: ["{name}: {title}", "{body}"],
   },
 };
-const fmt1 = (v, lang) => (Math.round(v * 10) / 10).toLocaleString(lang === "uk" ? "uk-UA" : lang, { maximumFractionDigits: 1 });
+// Без Intl: toLocaleString с локалью — миллисекунды CPU на холодном экземпляре. Десятичная запятая — везде,
+// кроме английского (так же писал Intl для ru, uk и es); тысяч в этих числах не бывает.
+const fmt1 = (v, lang) => {
+  const s = String(Math.round(v * 10) / 10);
+  return lang === "en" ? s : s.replace(".", ",");
+};
 function compose(lang, key, params) {
   const pair = (TEXTS[lang] || TEXTS.en)[key];
   const fill = (s) => s.replace(/\{(\w+)\}/g, (_, k) => {

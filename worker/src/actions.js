@@ -3,15 +3,22 @@
 // (web/analysis.js), и проверяет действия рецепта (web/recipe.js). Каждое действие напоминает один раз;
 // «Напомнить через 2 ч» — ещё раз. «Сделано» — из приложения или кнопкой прямо в уведомлении
 // (подпись в уведомлении вместо ключа доступа: service worker ключей не знает).
-// Состояние — action_state: (стик, партия, рецепт, действие) → когда напомнили, сделано, отложено до.
+// Состояние — action_state (action-state.js).
+//
+// CPU: разбор партии — самое дорогое, что делает воркер (миллисекунды на недели замеров), поэтому:
+//   • замеры читаются, только если ждёт действие по стадии, плотности или «до конца брожения»
+//     (по дням и «через N дней после» хватает часов);
+//   • для стадий замеры усредняются по часам в самой базе — анализ всё равно работает с часовыми точками;
+//   • стики разложены по четырём запускам cron в час (index.js), а не проверяются все разом.
 import "../../web/analysis.js";
 import "../../web/recipe.js";
 import { LIBRARY } from "./library.js";
 import { compileFormula } from "./formula.js";
 import { notify } from "./push.js";
+import { stateOf, upsert, actionsState } from "./action-state.js";
 
 const { Brew, Recipe } = globalThis;
-const DAY = 86400e3;
+const DAY = 86400e3, HOUR = 3600e3;
 const SNOOZE_MS = 2 * 3600e3;
 const LANGS = ["en", "ru", "uk", "es"];
 const BUTTONS = {
@@ -19,7 +26,6 @@ const BUTTONS = {
   uk: ["Зроблено", "Нагадати за 2 год"], es: ["Hecho", "Recordar en 2 h"],
 };
 
-const toC = (v, u) => v == null ? null : u === "F" ? (v - 32) * 5 / 9 : u === "K" ? v - 273.15 : v;
 const platoFromSG = (sg) => -616.868 + 1111.14 * sg - 630.272 * sg ** 2 + 135.997 * sg ** 3;
 const plausible = (g) => g != null && Number.isFinite(g) && g > -2 && g < 35;
 function median(arr) {
@@ -37,43 +43,38 @@ export async function loadStickRecipe(env, hash, ref) {
   return row ? JSON.parse(row.json) : null;
 }
 
-// Стадия, плотность и прогноз партии — как в приложении: полином стика, единицы, калибровка, анализ.
-async function batchContext(env, s, now) {
-  const dev = await env.DB.prepare("SELECT device FROM latest WHERE owner = ?1 ORDER BY ts DESC LIMIT 1").bind(s.hash).first();
-  if (!dev) return null;
-  const { results } = await env.DB.prepare(
-    "SELECT ts, angle, gravity, temperature, temp_units FROM readings WHERE owner = ?1 AND device = ?2 AND ts >= ?3 ORDER BY ts"
-  ).bind(s.hash, dev.device, s.batch_start).all();
-  const f = compileFormula(s.formula), off = s.t_offset || 0;
-  const rows = results.map((r) => {
-    const tc = toC(r.temperature, r.temp_units);
-    return { ts: r.ts, g: f && r.angle != null ? f(r.angle) : r.gravity, temperature: tc == null ? null : tc + off };
-  });
+// Что из замеров нужно действиям, которые ещё ждут: need — «gravity» (последняя плотность) и/или «stage»
+// (стадия и прогноз конца брожения — полный разбор). Плотность — как в приложении: полином стика, единицы.
+async function batchContext(env, s, now, device, need) {
+  const ctx = { stage: null, gravity: null, days: (now - s.batch_start) / DAY, ready: null };
+  if (!need.gravity && !need.stage) return ctx;
+  const f = compileFormula(s.formula);
+  const gOf = (r) => f && r.angle != null ? f(r.angle) : r.gravity;
+  const rows = (sql, ...args) => env.DB.prepare(sql).bind(s.hash, device, s.batch_start, ...args).all().then((x) => x.results);
+  // Единицы и НП — по первым замерам партии, текущая плотность — по последним пяти (медианы, как в приложении).
+  const [first, last] = await Promise.all([
+    rows("SELECT angle, gravity FROM readings WHERE owner = ?1 AND device = ?2 AND ts >= ?3 ORDER BY ts LIMIT 12"),
+    rows("SELECT angle, gravity FROM readings WHERE owner = ?1 AND device = ?2 AND ts >= ?3 ORDER BY ts DESC LIMIT 12"),
+  ]);
   let units = s.units === "SG" || s.units === "P" ? s.units : null;
-  if (!units) { const m = median(rows.slice(0, 12).map((r) => r.g)); units = m != null && m > 0.95 && m < 1.25 ? "SG" : "P"; }
-  if (units === "SG") rows.forEach((r) => { if (r.g != null) r.g = platoFromSG(r.g); });
-  const valid = rows.filter((r) => plausible(r.g));
-  const og = s.og_manual ?? median(valid.slice(0, 6).map((r) => r.g));
+  if (!units) { const m = median(first.map(gOf)); units = m != null && m > 0.95 && m < 1.25 ? "SG" : "P"; }
+  const toP = (g) => g != null && units === "SG" ? platoFromSG(g) : g;
+  const pOf = (r) => toP(gOf(r));
+  ctx.gravity = median(last.map(pOf).filter(plausible).slice(0, 5));
+  if (!need.stage) return ctx;
+  const og = s.og_manual ?? median(first.map(pOf).filter(plausible).slice(0, 6));
+  // Часовые средние: строк в 4–60 раз меньше, чем замеров, а анализ и так сводит их к часовым точкам.
+  const hourly = await rows(
+    `SELECT MAX(ts) AS ts, AVG(angle) AS angle, AVG(gravity) AS gravity FROM readings
+     WHERE owner = ?1 AND device = ?2 AND ts >= ?3 GROUP BY ts / ${HOUR} ORDER BY 1`);
   const a = Brew.analyze({
-    rows: rows.map((r) => ({ ts: r.ts, g: plausible(r.g) ? r.g : null, temperature: r.temperature })),
+    rows: hourly.map((r) => { const g = pOf(r); return { ts: r.ts, g: plausible(g) ? g : null }; }),
     now, batchStart: s.batch_start, og, fgManual: s.fg_target ?? null, marks: s.stage_marks ? JSON.parse(s.stage_marks) : [],
     style: s.style ? Brew.byId[s.style] || null : null,
   });
-  return { device: dev.device, stage: a.stage || null, gravity: median(valid.slice(-5).map((r) => r.g)), days: (now - s.batch_start) / DAY, ready: a.ready || null };
+  ctx.stage = a.stage || null; ctx.ready = a.ready || null;
+  return ctx;
 }
-
-async function stateOf(env, hash, batch, recipe) {
-  const { results } = await env.DB.prepare("SELECT key, fired, done, snooze FROM action_state WHERE owner = ?1 AND batch_start = ?2 AND recipe = ?3")
-    .bind(hash, batch, recipe).all();
-  return Object.fromEntries(results.map((x) => [x.key, x]));
-}
-const upsert = (env, hash, batch, recipe, key, fields) => {
-  const cols = Object.keys(fields);
-  return env.DB.prepare(
-    `INSERT INTO action_state (owner, batch_start, recipe, key, ${cols.join(", ")}) VALUES (?1, ?2, ?3, ?4, ${cols.map((_, i) => "?" + (i + 5)).join(", ")})
-     ON CONFLICT (owner, batch_start, recipe, key) DO UPDATE SET ${cols.map((c) => `${c} = excluded.${c}`).join(", ")}`
-  ).bind(hash, batch, recipe, key, ...Object.values(fields)).run();
-};
 
 // ---------- Подпись кнопок в уведомлении ----------
 async function ackKey(env) {
@@ -101,13 +102,16 @@ async function remind(env, s, a, device) {
   }));
 }
 
-// Раз в час (из onSchedule): все идущие, не остановленные партии с рецептом.
-export async function checkActions(env, now = Date.now()) {
+// Из cron каждые 15 минут; каждый стик проверяется раз в час — в свою четверть часа (slot 0–3), чтобы
+// разбор нескольких партий не складывался в один запуск. slot = null — все сразу (для проверки вручную).
+const slotOf = (hash) => parseInt(hash.slice(0, 2), 16) % 4;
+export async function checkActions(env, now = Date.now(), slot = null) {
   const { results } = await env.DB.prepare(
-    `SELECT hash, id, batch_start, recipe, formula, units, style, fg_target, og_manual, stage_marks, t_offset FROM tokens
+    `SELECT hash, id, batch_start, recipe, formula, units, style, fg_target, og_manual, stage_marks FROM tokens
      WHERE batch_start IS NOT NULL AND batch_start < ?1 AND batch_end IS NULL AND recipe IS NOT NULL`
   ).bind(now).all();
   for (const s of results) {
+    if (slot != null && slotOf(s.hash) !== slot) continue;
     try { await checkStick(env, s, now); } catch (e) { console.error("actions", s.id, e); }
   }
 }
@@ -117,35 +121,32 @@ export async function checkStick(env, s, now) {
   const list = recipe ? Recipe.actions(recipe) : [];
   if (!list.length) return;
   const state = await stateOf(env, s.hash, s.batch_start, s.recipe);
-  const ctx = await batchContext(env, s, now);
-  if (!ctx) return;
+  // Ждут срока: ещё не напоминали. Ждут повтора: отложены («Напомнить через 2 ч»), и время вышло.
+  const again = list.filter((a) => { const st = state[a.key]; return st && !st.done && st.fired && st.snooze && now >= st.snooze; });
+  const waiting = list.filter((a) => !state[a.key] || (!state[a.key].done && !state[a.key].fired));
+  if (!again.length && !waiting.length) return;
+  const dev = await env.DB.prepare("SELECT device FROM latest WHERE owner = ?1 ORDER BY ts DESC LIMIT 1").bind(s.hash).first();
+  if (!dev) return;
+  for (const a of again) {
+    await upsert(env, s.hash, s.batch_start, s.recipe, a.key, { fired: now, snooze: null });
+    await remind(env, s, a, dev.device);
+  }
+  if (!waiting.length) return;
+  const need = {
+    gravity: waiting.some((a) => a.when.plato != null),
+    stage: waiting.some((a) => a.when.stage != null || a.when.before_end_h != null),
+  };
+  const ctx = await batchContext(env, s, now, dev.device, need);
   // Первая проверка партии (рецепт привязали не сразу): то, что уже пора, отмечаем без уведомлений —
   // в приложении оно видно, а пачка запоздалых пушей ни к чему.
   const quiet = !state._init;
-  for (const a of list) {
-    const st = state[a.key];
-    if (st && st.done) continue;
-    if (st && st.fired) {
-      if (st.snooze && now >= st.snooze) {
-        await upsert(env, s.hash, s.batch_start, s.recipe, a.key, { fired: now, snooze: null });
-        await remind(env, s, a, ctx.device);
-      }
-      continue;
-    }
+  for (const a of waiting) {
     if (!Recipe.actionDue(a, { ...ctx, now, state })) continue;
     await upsert(env, s.hash, s.batch_start, s.recipe, a.key, { fired: now });
     state[a.key] = { fired: now };
-    if (!quiet) await remind(env, s, a, ctx.device);
+    if (!quiet) await remind(env, s, a, dev.device);
   }
   if (quiet) await upsert(env, s.hash, s.batch_start, s.recipe, "_init", { fired: now });
-}
-
-// Состояние действий текущей партии — в /api/devices: {key: {fired, done, snooze}}.
-export async function actionsState(env, stick) {
-  if (!stick.batch_start || !stick.recipe) return {};
-  const st = await stateOf(env, stick.hash, stick.batch_start, stick.recipe);
-  delete st._init;
-  return Object.fromEntries(Object.entries(st).map(([k, v]) => [k, { fired: v.fired ?? null, done: v.done ?? null, snooze: v.snooze ?? null }]));
 }
 
 async function apply(env, hash, batch, recipe, key, op, now) {
